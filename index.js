@@ -381,6 +381,52 @@ const availableSlots = () => slots.filter(s => !s.occupied && !s.reserved);
 // Minimum distance cars must keep from each other (in world units)
 const CAR_SAFE_DIST = 2.4;
 const PARKING_CLEARANCE = 2.25;
+const LOWER_AISLE_Z = -4;
+const UPPER_AISLE_Z = 8;
+const ENTRY_X = -14;
+const EXIT_X = 14;
+const MAX_ACTIVE_TRAFFIC = 2;
+const ROUTE_ZONES = {
+  ENTRY: 'entry',
+  LOWER: 'lower',
+  UPPER: 'upper',
+};
+
+function isTrafficActive(carData) {
+  return carData.state !== 'parked' && carData.state !== 'removed';
+}
+
+function activeTrafficCount() {
+  return activeCars.filter(isTrafficActive).length;
+}
+
+function getTrafficLane(carData) {
+  return carData.slot?.row ?? 0;
+}
+
+function getRouteZonesForSlot(slot, direction = 'entering') {
+  if (slot.row === 0) {
+    return direction === 'leaving'
+      ? [ROUTE_ZONES.LOWER]
+      : [ROUTE_ZONES.ENTRY, ROUTE_ZONES.LOWER];
+  }
+
+  return direction === 'leaving'
+    ? [ROUTE_ZONES.UPPER]
+    : [ROUTE_ZONES.ENTRY, ROUTE_ZONES.UPPER];
+}
+
+function routesConflict(aZones, bZones) {
+  return aZones.some(zone => bZones.includes(zone));
+}
+
+function isRouteBusy(routeZones, except = null) {
+  return activeCars.some(c =>
+    c !== except &&
+    isTrafficActive(c) &&
+    routesConflict(routeZones, c.routeZones ?? getRouteZonesForSlot(c.slot, c.state))
+  );
+}
 
 /**
  * Returns true if another moving car is within CAR_SAFE_DIST directly ahead of carData.
@@ -420,8 +466,8 @@ function isPositionClear(carData, position, clearance = PARKING_CLEARANCE) {
 
 // Car states: 'entering', 'driving_to_slot', 'parked', 'leaving'
 function spawnCar() {
-  const freeSlots = availableSlots();
-  if (freeSlots.length === 0) return;
+  const freeSlots = availableSlots().filter(slot => !isRouteBusy(getRouteZonesForSlot(slot, 'entering')));
+  if (freeSlots.length === 0 || activeTrafficCount() >= MAX_ACTIVE_TRAFFIC) return false;
 
   const slot = freeSlots[Math.floor(Math.random() * freeSlots.length)];
   slot.reserved = true;
@@ -442,11 +488,17 @@ function spawnCar() {
 
   const slotPos = slot.worldPos;
   const waypoints = [
-    new THREE.Vector3(-14, 0.05, -4),
-    new THREE.Vector3(-12, 0.05, -4),
-    new THREE.Vector3(slotPos.x, 0.05, -4),
-    new THREE.Vector3(slotPos.x, 0.05, slotPos.z),
+    new THREE.Vector3(ENTRY_X, 0.05, LOWER_AISLE_Z),
   ];
+
+  if (slot.row === 0) {
+    waypoints.push(new THREE.Vector3(-12, 0.05, LOWER_AISLE_Z));
+    waypoints.push(new THREE.Vector3(slotPos.x, 0.05, LOWER_AISLE_Z));
+  } else {
+    waypoints.push(new THREE.Vector3(ENTRY_X, 0.05, UPPER_AISLE_Z));
+    waypoints.push(new THREE.Vector3(slotPos.x, 0.05, UPPER_AISLE_Z));
+  }
+  waypoints.push(new THREE.Vector3(slotPos.x, 0.05, slotPos.z));
 
   const carData = {
     mesh: car,
@@ -454,17 +506,19 @@ function spawnCar() {
     state: 'entering',
     waypoints,
     waypointIndex: 0,
-    speed: 3.5 + Math.random() * 1.5,
+    speed: 4.5 + Math.random() * 1.2,
     id,
     plateSprite,
     parkTime: 0,
-    maxParkTime: 12 + Math.random() * 18,
+    maxParkTime: 10 + Math.random() * 14,
     highlighted: false,
     highlightTime: 0,
     billing: 0,
     highlightRing: null,
+    routeZones: getRouteZonesForSlot(slot, 'entering'),
   };
   activeCars.push(carData);
+  return true;
 }
 
 function generatePlate() {
@@ -531,16 +585,15 @@ function createLeavePath(carData) {
   const pos = carData.mesh.position.clone();
   if (carData.slot.row === 1) {
     return [
-      new THREE.Vector3(pos.x, 0.05, 8),
-      new THREE.Vector3(-18, 0.05, 8),
+      new THREE.Vector3(pos.x, 0.05, UPPER_AISLE_Z),
+      new THREE.Vector3(-18, 0.05, UPPER_AISLE_Z),
     ];
   }
 
   return [
-    new THREE.Vector3(pos.x, 0.05, -4),
-    new THREE.Vector3(14, 0.05, -4),
-    new THREE.Vector3(14, 0.05, 8),
-    new THREE.Vector3(-18, 0.05, 8),
+    new THREE.Vector3(pos.x, 0.05, LOWER_AISLE_Z),
+    new THREE.Vector3(EXIT_X, 0.05, LOWER_AISLE_Z),
+    new THREE.Vector3(18, 0.05, LOWER_AISLE_Z),
   ];
 }
 
@@ -625,7 +678,7 @@ document.head.appendChild(style);
 const clock = new THREE.Clock();
 let totalRevenue = 0;
 let spawnTimer = 0;
-const SPAWN_INTERVAL = 3.0;
+const SPAWN_INTERVAL = 1.5;
 
 function updateCar(carData, dt) {
   const car = carData.mesh;
@@ -649,11 +702,15 @@ function updateCar(carData, dt) {
         if (!isBlockedAhead(carData)) {
           dir.normalize();
           const move = Math.min(carData.speed * dt, dist);
-          car.position.add(dir.multiplyScalar(move));
+          const nextPosition = car.position.clone().add(dir.clone().multiplyScalar(move));
 
-          // Face direction of travel
-          const angle = Math.atan2(dir.x, dir.z);
-          car.rotation.y = THREE.MathUtils.lerp(car.rotation.y, angle, 0.1);
+          if (isPositionClear(carData, nextPosition, 2.35)) {
+            car.position.copy(nextPosition);
+
+            // Face direction of travel
+            const angle = Math.atan2(dir.x, dir.z);
+            car.rotation.y = THREE.MathUtils.lerp(car.rotation.y, angle, 0.1);
+          }
         }
         // When blocked, car simply waits (no position change, no rotation jitter)
       }
@@ -677,19 +734,26 @@ function updateCar(carData, dt) {
       barrierPivot.rotation.x = THREE.MathUtils.lerp(barrierPivot.rotation.x, 0, 0.05);
     }
   } else if (carData.state === 'parked') {
-    carData.parkTime += dt;
+    carData.parkTime = Math.min(carData.parkTime + dt, carData.maxParkTime);
 
     // ---- Fixed billing: ₹20 base (≤60 virtual min), +₹2/min beyond ----
     carData.billing = calcBilling(carData.parkTime);
 
     const leavePath = createLeavePath(carData);
-    if (carData.parkTime > carData.maxParkTime && isPositionClear(carData, leavePath[0], 2.6)) {
+    const leaveZones = getRouteZonesForSlot(carData.slot, 'leaving');
+    if (
+      carData.parkTime >= carData.maxParkTime &&
+      activeTrafficCount() < MAX_ACTIVE_TRAFFIC &&
+      !isRouteBusy(leaveZones, carData) &&
+      isPositionClear(carData, leavePath[0], 2.6)
+    ) {
       carData.state = 'leaving';
       carData.slot.occupied = false;
       carData.slot.reserved = false;
       carData.slot.car = null;
       carData.waypoints = leavePath;
       carData.waypointIndex = 0;
+      carData.routeZones = leaveZones;
       totalRevenue += carData.billing;
     }
   } else if (carData.state === 'leaving') {
@@ -794,10 +858,9 @@ function animate() {
   if (
     spawnTimer > SPAWN_INTERVAL &&
     availableSlots().length > 0 &&
-    activeCars.filter(c => c.state !== 'removed' && c.state !== 'parked').length < 2
+    activeTrafficCount() < MAX_ACTIVE_TRAFFIC
   ) {
-    spawnCar();
-    spawnTimer = 0;
+    if (spawnCar()) spawnTimer = 0;
   }
 
   activeCars.forEach(c => {
@@ -827,8 +890,12 @@ function animate() {
 
 renderer.setAnimationLoop(animate);
 
-setTimeout(() => spawnCar(), 500);
-setTimeout(() => spawnCar(), 2000);
+setTimeout(() => {
+  spawnCar();
+}, 500);
+setTimeout(() => {
+  spawnCar();
+}, 1200);
 
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
